@@ -97,7 +97,8 @@ have added some terms to EGRAPH, you MUST call `egraph-rebuild' before calling
 this function."
   (bind ((n-enodes (egraph-n-enodes *egraph*))
          (n-eclasses (egraph-n-eclasses *egraph*))
-         (rules (mappend #'compiled-rules (ensure-list rule-sets))))
+         (rules (mappend #'compiled-rules (ensure-list rule-sets)))
+         (some-rule-banned nil))
     (when verbose (format t "Applying rules... "))
     (unwind-protect
          (loop for (rule . included-names) in rules do
@@ -118,11 +119,14 @@ this function."
                            (handler-case (funcall rule :match-limit match-limit)
                              (match-limit-exceeded (c)
                                (when verbose (format t "~&~a~%" c))
+                               (setf some-rule-banned t)
                                (setf (gethash rule ban-until-table)
                                      (1- (ash initial-ban-length ban-times)))
                                (incf (gethash rule ban-times-table 0)))))
-                          ((> ban-until 1) (decf (gethash rule ban-until-table)))
-                          (ban-until (remhash rule ban-until-table)))))
+                          (t (setf some-rule-banned t)
+                             (if (> ban-until 1)
+                                 (decf (gethash rule ban-until-table))
+                                 (remhash rule ban-until-table))))))
                  (t (funcall rule))))
       (when verbose (format t "Rebuilding... "))
       (egraph-rebuild :prune-constant prune-constant))
@@ -131,6 +135,4 @@ this function."
       (when verbose
         (format t "Done. ~a enodes, ~a eclasses~%" n-enodes-1 n-eclasses-1))
       (and (= n-enodes n-enodes-1) (= n-eclasses n-eclasses-1)
-           ;; If some rules are still banned, continue till they reactivate
-           (or (not backoff-state)
-               (zerop (hash-table-count (backoff-state-ban-until-table backoff-state))))))))
+           (not some-rule-banned)))))

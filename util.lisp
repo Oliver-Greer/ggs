@@ -11,7 +11,8 @@
            #:var-p #:seq-var-p #:seq-var-pos #:gensym-1 #:case/bind
            #:get-rules #:get-analysis #:get-user-decls #:get-analysis-data
            #:alist-like-get #:with-careful
-           #:let/static #:memo-labels))
+           #:let/static #:memo-labels
+           #:get-floating-point-modes #:set-floating-point-modes))
 
 (in-package :ggs/util)
 
@@ -308,3 +309,22 @@ errors on cycle."
                          (gethash ,arg %memo) (locally ,@fn-body)))
                   (t (gethash ,arg %memo)))))
        ,@body)))
+
+(defun get-floating-point-modes ()
+  #+sbcl (sb-int:get-floating-point-modes)
+  #+(or abcl cmucl) (extensions:get-floating-point-modes)
+  #+ccl (ccl:get-fpu-mode)
+  #+ecl (ext:trap-fpe 'last nil)        ; enabled traps only, as bits
+  #+mezzano (mezzano.runtime::get-fpu-mode)
+  #-(or sbcl abcl cmucl ccl ecl mezzano)
+  (warn "GET-FLOATING-POINT-MODES not implemented for ~A, ask upstream about it"
+        (lisp-implementation-type)))
+
+(defun set-floating-point-modes (modes)
+  #-(or sbcl abcl cmucl ccl ecl mezzano) (declare (ignore modes))
+  #+sbcl (apply #'sb-int:set-floating-point-modes modes)
+  #+(or abcl cmucl) (apply #'extensions:set-floating-point-modes modes)
+  #+ccl (apply #'ccl:set-fpu-mode modes)
+  ;; (ext:trap-fpe BITS t) only adds traps, so disable all of them first
+  #+ecl (progn (ext:trap-fpe -1 nil) (ext:trap-fpe modes t))
+  #+mezzano (apply #'mezzano.runtime::set-fpu-mode modes))

@@ -37,6 +37,9 @@ MAX-RESTART=64."
                    for i from 0
                    for nproc-1 = (if (< i rem) (1+ nproc) nproc)
                    do (with-standard-io-syntax
+                        (write `(set-floating-point-modes ',(get-floating-point-modes))
+                               :stream (uiop:process-info-input proc))
+                        (terpri (uiop:process-info-input proc))
                         (write `(apply #'stochastic-search
                                        ',term ',rule-set ',cost
                                        :seed ',(+ seed (* i stride))
@@ -59,10 +62,12 @@ MAX-RESTART=64."
          (compiled-rule-set rule-set cost proxy-cost
                             (analyses-alist cost proxy-cost analyses))
          (let* ((finish-flag (list nil))
+                (floating-point-modes (get-floating-point-modes))
                 (threads (mapcar
                           (lambda (i)
                             (bt:make-thread
                              (lambda ()
+                               (set-floating-point-modes floating-point-modes)
                                (multiple-value-list
                                 (apply #'stochastic-search-1 term rule-set cost
                                        :seed (+ seed (* i stride))
@@ -186,95 +191,94 @@ MAX-RESTART=64."
          (full-history '()))
     (declare (function get-cost))
 
-    (float-features:with-float-traps-masked t
-      ;; Outer loop: restart with different seeds
-      (block solve
-        (loop for seed-1 from seed by stride do
-          ;; Inner loop: one run of stochastic search
-          (let* ((*random-state* (sb-ext:seed-random-state seed-1))
-                 (node init-node)
-                 (best-cost-1 init-cost)
-                 (n-stall 0)
-                 (best-cost-soft init-cost)
-                 (n-stall-soft 0)
-                 (n-walk hard-walk))
-            (declare (integer n-accepted n-restart n-stall n-stall-soft n-walk))
-            (when (and max-restart (>= seed-1 (+ seed max-restart)))
-              (return))
-            (when save-full-history
-              (push (nreverse (list :seed seed-1 (list :term init-term :cost init-cost)))
-                    full-history))
-            (incf n-restart)
-            (loop for i of-type fixnum from 0 do
-              (progn
-                (when (or (car finish-flag)
-                          ;; Check time every 1024 iters, because
-                          ;; GET-INTERNAL-REAL-TIME is slow
-                          (and end-time
-                               (zerop (mod i 1024))
-                               (>= (get-internal-real-time) end-time)))
-                  (return-from solve))
+    ;; Outer loop: restart with different seeds
+    (block solve
+      (loop for seed-1 from seed by stride do
+        ;; Inner loop: one run of stochastic search
+        (let* ((*random-state* (sb-ext:seed-random-state seed-1))
+               (node init-node)
+               (best-cost-1 init-cost)
+               (n-stall 0)
+               (best-cost-soft init-cost)
+               (n-stall-soft 0)
+               (n-walk hard-walk))
+          (declare (integer n-accepted n-restart n-stall n-stall-soft n-walk))
+          (when (and max-restart (>= seed-1 (+ seed max-restart)))
+            (return))
+          (when save-full-history
+            (push (nreverse (list :seed seed-1 (list :term init-term :cost init-cost)))
+                  full-history))
+          (incf n-restart)
+          (loop for i of-type fixnum from 0 do
+            (progn
+              (when (or (car finish-flag)
+                        ;; Check time every 1024 iters, because
+                        ;; GET-INTERNAL-REAL-TIME is slow
+                        (and end-time
+                             (zerop (mod i 1024))
+                             (>= (get-internal-real-time) end-time)))
+                (return-from solve))
 
-                ;; FIXME: a constant top-level NODE might still be rewritable,
-                ;; although this probably is not usually useful.
-                (when (or (not (rose-node-p node))
-                          (zerop (rose-node-n-rewrites node)))
-                  (return-from solve))
+              ;; FIXME: a constant top-level NODE might still be rewritable,
+              ;; although this probably is not usually useful.
+              (when (or (not (rose-node-p node))
+                        (zerop (rose-node-n-rewrites node)))
+                (return-from solve))
 
-                (cond ((plusp n-walk)
-                       (decf n-walk)
-                       (setq node
-                             (search-rewrite-n-rewrites
-                              node offset (random (rose-node-n-rewrites node))
-                              sample-inf-temp finalize-node beta-constant)))
-                      (t
-                       (setq node
-                             (search-rewrite-weight
-                              node offset (random (rose-node-weight node))
-                              sample-fin-temp finalize-node beta-constant))))
+              (cond ((plusp n-walk)
+                     (decf n-walk)
+                     (setq node
+                           (search-rewrite-n-rewrites
+                            node offset (random (rose-node-n-rewrites node))
+                            sample-inf-temp finalize-node beta-constant)))
+                    (t
+                     (setq node
+                           (search-rewrite-weight
+                            node offset (random (rose-node-weight node))
+                            sample-fin-temp finalize-node beta-constant))))
 
-                (incf n-accepted)
-                (let ((cost (funcall get-cost node)))
-                  (when save-full-history
-                    (push (list :term (node-term node offset)
-                                :cost cost
-                                :ruleset *last-fired-ruleset*)
-                          (car full-history)))
-                  ;; Check for cost function decrease
-                  (if (< cost best-cost-1)
-                      (progn
-                        (when verbose
-                          (format t "~&Iteration ~a/~a found ~a ~a~%"
-                                  seed-1 i cost (node-term node offset)))
-                        (setq best-cost-1 cost
-                              n-stall 0)
-                        (when (< cost best-cost)
-                          (setq best-cost cost
-                                best-term (node-term node offset))
-                          (when save-cost-history
-                            (push (list (- (get-internal-real-time) start-time) cost)
-                                  cost-history))
-                          (when (<= cost target-cost)
-                            (setf (car finish-flag) t)
-                            (return-from solve))))
-                      (incf n-stall))
+              (incf n-accepted)
+              (let ((cost (funcall get-cost node)))
+                (when save-full-history
+                  (push (list :term (node-term node offset)
+                              :cost cost
+                              :ruleset *last-fired-ruleset*)
+                        (car full-history)))
+                ;; Check for cost function decrease
+                (if (< cost best-cost-1)
+                    (progn
+                      (when verbose
+                        (format t "~&Iteration ~a/~a found ~a ~a~%"
+                                seed-1 i cost (node-term node offset)))
+                      (setq best-cost-1 cost
+                            n-stall 0)
+                      (when (< cost best-cost)
+                        (setq best-cost cost
+                              best-term (node-term node offset))
+                        (when save-cost-history
+                          (push (list (- (get-internal-real-time) start-time) cost)
+                                cost-history))
+                        (when (<= cost target-cost)
+                          (setf (car finish-flag) t)
+                          (return-from solve))))
+                    (incf n-stall))
 
-                  ;; inf-temp walk (soft restart) bookkeeping
-                  (if (or (plusp n-walk) (< cost best-cost-soft))
-                      (setq best-cost-soft cost
-                            n-stall-soft 0)
-                      (incf n-stall-soft))
-                  (when (and soft-stall (>= n-stall-soft soft-stall))
-                    (setq n-walk soft-walk
-                          n-stall-soft 0))
+                ;; inf-temp walk (soft restart) bookkeeping
+                (if (or (plusp n-walk) (< cost best-cost-soft))
+                    (setq best-cost-soft cost
+                          n-stall-soft 0)
+                    (incf n-stall-soft))
+                (when (and soft-stall (>= n-stall-soft soft-stall))
+                  (setq n-walk soft-walk
+                        n-stall-soft 0))
 
-                  ;; Check for restart
-                  (unless (and (or (not max-stall) (< n-stall max-stall))
-                               (< cost +inf-cost+))
-                    (when verbose
-                      (format t "~&Iteration ~a/~a restart ~a ~a~%"
-                              seed-1 i cost (node-term node offset)))
-                    (return)))))))))
+                ;; Check for restart
+                (unless (and (or (not max-stall) (< n-stall max-stall))
+                             (< cost +inf-cost+))
+                  (when verbose
+                    (format t "~&Iteration ~a/~a restart ~a ~a~%"
+                            seed-1 i cost (node-term node offset)))
+                  (return))))))))
     (values best-term best-cost
             `( :n-accepted ,n-accepted :n-restart ,n-restart
                ,@(when save-cost-history

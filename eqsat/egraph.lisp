@@ -150,8 +150,8 @@ CLASS-LIST, N-ECLASSES and FSYM-INDEX are only up-to-date after
   (analysis-info-list (mapcar #'compiled-analysis (ensure-list analyses)) :type list)
   (analysis-work-list nil :type list))
 
-(defvar *egraph*)
-(setf (documentation '*egraph* 'variable) "Current egraph under operation.")
+(declaim (type egraph *egraph*))
+(defvar-unbound *egraph* "Current egraph under operation.")
 
 (defun make-analysis-data (eclass-info enode)
   (loop for analysis-info in (egraph-analysis-info-list *egraph*)
@@ -199,7 +199,7 @@ CLASS-LIST, N-ECLASSES and FSYM-INDEX are only up-to-date after
 (-> %intern-enode (enode) enode)
 (defun %intern-enode (key-node)
   (declare (optimize speed (safety 0)))
-  (let* ((g *egraph*)
+  (let* ((g (with-careful *egraph*))
          (hc (egraph-hash-cons g)))
     ;; Probe with the (dynamic-extent) KEY-NODE; only cons a real enode on miss.
     (values
@@ -224,7 +224,7 @@ CLASS-LIST, N-ECLASSES and FSYM-INDEX are only up-to-date after
 (defun %intern-merge-enode (eclass key-node)
   "Fusion of (%enode-merge ECLASS (%intern-enode KEY-NODE))."
   (declare (optimize speed (safety 0)))
-  (let* ((g *egraph*)
+  (let* ((g (with-careful *egraph*))
          (hc (egraph-hash-cons g))
          (eclass (enode-find eclass)))
     (multiple-value-bind (enode existing-p)
@@ -241,47 +241,60 @@ CLASS-LIST, N-ECLASSES and FSYM-INDEX are only up-to-date after
       (when existing-p
         (%enode-merge enode eclass)))))
 
-(defmacro with-key-node (key-node-var (fsym &rest args) &body body)
-  ;; internal, may evaluate FSYM and ARGS multiple times, please only pass in
-  ;; variables
-  `(let* (,@(mapcar (lambda (arg) `(,arg (enode-find ,arg))) args)
-          (hash
-            (let ((hash (sxhash ,fsym))
-                  (mul (logand 3622009729038463111 most-positive-fixnum))
-                  (xor (logand 608948948376289905 most-positive-fixnum)))
-              (declare (ignorable mul xor))
-              ,@(mapcar
-                 (lambda (arg)
-                   `(setq hash (logand (+ hash (* (enode-hash-code ,arg) mul)) most-positive-fixnum)
-                          hash (logand (logxor xor hash (ash hash -5)) most-positive-fixnum)))
-                 args)
-              (ldb (byte +enode-hash-bits+ 0) hash)))
-          (,key-node-var
-            (%make-enode :fsym ,fsym :args (list ,@args)
-                         :hash-code-and-flags (logior (ash hash +enode-flag-bits+) 1))))
-     (declare (dynamic-extent ,key-node-var))
-     ,@body))
+(defmacro with-key-node (key-node-var (fsym &rest arg-items) &body body)
+  "Internal, FSYM maybe evaluated multiple time, please pass in a constant or
+variable. ARG-ITEMS should be like what `list-form-items' return."
+  (bind ((arg-vars (make-gensym-list (length arg-items) "ARG"))
+         ((:flet set-hash-form (hash arg))
+          `(setq ,hash (logand (+ ,hash (* (enode-hash-code ,arg) mul)) most-positive-fixnum)
+                 ,hash (logand (logxor xor ,hash (ash ,hash -5)) most-positive-fixnum))))
+    `(let* (,@(mapcar (lambda (arg-var arg)
+                        (if (single-item-p arg)
+                            `(,arg-var (enode-find ,(cadr arg)))
+                            `(,arg-var (mapcar #'enode-find ,arg))))
+                      arg-vars arg-items)
+            (hash
+              (let ((hash (sxhash ,fsym))
+                    (mul (logand 3622009729038463111 most-positive-fixnum))
+                    (xor (logand 608948948376289905 most-positive-fixnum)))
+                (declare (ignorable mul xor))
+                ,@(mapcar
+                   (lambda (arg-var arg)
+                     (if (single-item-p arg)
+                         (set-hash-form 'hash arg-var)
+                         `(dolist (arg-1 ,arg-var)
+                            ,(set-hash-form 'hash 'arg-1))))
+                   arg-vars arg-items)
+                (ldb (byte +enode-hash-bits+ 0) hash)))
+            (,key-node-var
+              (%make-enode
+               :fsym ,fsym
+               :args (append ,@(mapcar (lambda (arg-var arg)
+                                         (if (single-item-p arg) `(list ,arg-var) arg-var))
+                                       arg-vars arg-items))
+               :hash-code-and-flags (logior (ash hash +enode-flag-bits+) 1))))
+       (declare (dynamic-extent ,key-node-var))
+       ,@body)))
 
-(declaim (inline make-enode))
+(defmacro %make-enode-from-args (fsym args-form)
+  `(let/static constantp ((%fsym ,fsym))
+     (declare (optimize speed (safety 0)))
+     (with-key-node key-node (%fsym ,@(list-form-items args-form))
+       (%intern-enode key-node))))
+
+(defun make-enode-from-args (fsym args)
+  "Make an enode inside `*egraph*'."
+  (%make-enode-from-args fsym args))
+
 (defun make-enode (fsym &rest args)
   "Make an enode inside `*egraph*'."
-  (dolist (arg args) (check-type arg enode))
-  (let ((key-node (%make-enode :fsym fsym :args args)))
-    (declare (dynamic-extent key-node))
-    (canonicalize-key-node key-node)
-    (%intern-enode key-node)))
+  (%make-enode-from-args fsym args))
 
-(define-compiler-macro make-enode (fsym &rest args &environment env)
-  ;; don't rebind FSYM if it's a constant, so that (sxhash FSYM) inside
-  ;; `with-key-node' can be constant folded
-  (let ((fsym-var (unless (constantp fsym env) 'fsym))
-        (arg-vars (make-gensym-list (length args) "ARG")))
-    `(let (,@(when fsym-var `((,fsym-var ,fsym)))
-           ,@(mapcar #'list arg-vars args))
-       (declare (optimize speed (safety 0)))
-       ,@(mapcar (lambda (arg) `(check-type ,arg enode)) arg-vars)
-       (with-key-node key-node (,(or fsym-var fsym) ,@arg-vars)
-         (%intern-enode key-node)))))
+(define-compiler-macro make-enode-from-args (fsym args)
+  `(%make-enode-from-args ,fsym ,args))
+
+(define-compiler-macro make-enode (fsym &rest args)
+  `(%make-enode-from-args ,fsym (list ,@args)))
 
 (declaim (inline enode-merge))
 (defun enode-merge (x y)
@@ -290,21 +303,19 @@ CLASS-LIST, N-ECLASSES and FSYM-INDEX are only up-to-date after
   (check-type y enode)
   (%enode-merge x y))
 
-(define-compiler-macro enode-merge (&whole form x y &environment env)
+(defmacro %merge-make-enode-from-args (existing fsym args-form)
+  (once-only (existing)
+    `(let/static constantp ((%fsym ,fsym))
+       (declare (optimize speed (safety 0)))
+       (check-type ,existing enode)
+       (with-key-node key-node (%fsym ,@(list-form-items args-form))
+         (%intern-merge-enode ,existing key-node)))))
+
+(define-compiler-macro enode-merge (&whole form x y)
   (cond ((and (consp y) (eql (car y) 'make-enode))
-         (destructuring-bind (fsym &rest args) (cdr y)
-           (once-only (x)
-             ;; don't rebind FSYM if it's a constant, so that (sxhash FSYM) inside
-             ;; `with-key-node' can be constant folded
-             (let ((fsym-var (unless (constantp fsym env) 'fsym))
-                   (arg-vars (make-gensym-list (length args) "ARG")))
-               `(let (,@(when fsym-var `((,fsym-var ,fsym)))
-                      ,@(mapcar #'list arg-vars args))
-                  (declare (optimize speed (safety 0)))
-                  (check-type ,x enode)
-                  ,@(mapcar (lambda (arg) `(check-type ,arg enode)) arg-vars)
-                  (with-key-node key-node (,(or fsym-var fsym) ,@arg-vars)
-                    (%intern-merge-enode ,x key-node)))))))
+         `(%merge-make-enode-from-args ,x ,(cadr y) (list ,@(cddr y))))
+        ((and (consp y) (eql (car y) 'make-enode-from-args))
+         `(%merge-make-enode-from-args ,x ,(cadr y) ,(caddr y)))
         (t form)))
 
 (-> %enode-merge (enode enode) null)
@@ -319,7 +330,7 @@ CLASS-LIST, N-ECLASSES and FSYM-INDEX are only up-to-date after
                  (eclass-info-n-parents py))
           (rotatef x y)
           (rotatef px py))
-        (let ((g *egraph*))
+        (let ((g (with-careful *egraph*)))
           (dolist (parent (eclass-info-parents py))
             (when (plusp (enode-canonical-flag parent))
               (setf (enode-canonical-flag parent) 0)
@@ -330,9 +341,8 @@ CLASS-LIST, N-ECLASSES and FSYM-INDEX are only up-to-date after
         (merge-analysis-data x py)
         nil))))
 
-(defun egraph-rebuild (&key prune-constant &aux (g *egraph*))
+(defun egraph-rebuild (&key prune-constant &aux (g (with-careful *egraph*)))
   (declare (optimize speed (safety 0)))
-  (check-type g egraph)
   (setf prune-constant (and prune-constant (ensure-function prune-constant)))
 
   ;; Upward propagation
@@ -498,20 +508,14 @@ Only contains canonical enodes after `egraph-rebuild'."
 
 Currently no effort is spent optimizing this, use it only for convenience.
 Use `yield-rewrite' and `make-enode' for serious business."
-  (bind ((memo (make-hash-table))       ; used to preserve sharing
-         ((:flet check-var (maybe-var))
-          (when (var-p maybe-var)
-            (error "Variable ~a in ~a" maybe-var term))
-          maybe-var)
-         ((:labels process (term))
-          (case (gethash term memo)
-            (visiting (error "Cycle"))
-            ((nil)
-             (setf (gethash term memo) 'visiting
-                   (gethash term memo)
-                   (cond ((consp term)
-                          (apply #'make-enode (check-var (car term)) (mapcar #'process (cdr term))))
-                         ((enode-p term) term)
-                         (t (make-enode (check-var term))))))
-            (t (gethash term memo)))))
-    (process term)))
+  (flet ((check-var (maybe-var)
+           (when (var-p maybe-var)
+             (error "Variable ~a in ~a" maybe-var term))))
+    (memo-labels ((process (term)
+                    (cond ((consp term)
+                           (check-var (car term))
+                           (apply #'make-enode (car term) (mapcar #'process (cdr term))))
+                          ((enode-p term) term)
+                          (t (check-var term)
+                             (make-enode term)))))
+      (process term))))

@@ -1,6 +1,7 @@
 (uiop:define-package :ggs/stochastic
     (:use #:cl #:alexandria #:ggs/util #:ggs/common)
-  (:import-from #:serapeum #:eval-always #:collecting #:partition)
+  (:import-from #:serapeum #:eval-always #:collecting #:partition #:assort
+                #:lret #:defvar-unbound #:with-collectors)
   (:import-from #:metabang-bind #:bind)
   (:reexport #:ggs/common)
-  (:export #:stochastic-search #:define-tree-sum-cost #:precompile-stochastic-rule-set))
+  (:export #:stochastic-search #:precompile-stochastic-rule-set))

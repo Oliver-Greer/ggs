@@ -1,18 +1,11 @@
 (in-package :ggs/eqsat)
 
 (defun build-term (enode selections)
-  (bind ((memo (make-hash-table))       ; used to preserve sharing
-         ((:labels process (class))
-          (case (gethash class memo)
-            (visiting (error "Cycle"))
-            ((nil)
-             (setf (gethash class memo) 'visiting
-                   (gethash class memo)
-                   (let ((enode (gethash class selections)))
-                     (if (plusp (enode-n-args enode))
-                         (cons (enode-fsym enode) (map-enode-args #'process enode))
-                         (enode-fsym enode)))))
-            (t (gethash class memo)))))
+  (memo-labels ((process (class)
+                  (let ((enode (gethash class selections)))
+                    (if (plusp (enode-n-args enode))
+                        (cons (enode-fsym enode) (map-enode-args #'process enode))
+                        (enode-fsym enode)))))
     (process (enode-find enode))))
 
 ;; FIXME: The extraction functions can take analysis not in `*egraph*', as long
@@ -32,8 +25,10 @@
     selections))
 
 (defun greedy-extract (enode cost-analysis)
-  "Greedy extract a term for ENODE from `*egraph*' using COST-ANALYSIS."
-  (build-term enode (greedy-select cost-analysis)))
+  "Greedy extract a term for ENODE from `*egraph*' using COST-ANALYSIS.
+Return the extracted term and its cost."
+  (values (build-term enode (greedy-select cost-analysis))
+          (enode-analysis-data cost-analysis enode)))
 
 (defun lp-select (enode weight-analysis)
   (let ((class-vars (make-hash-table))  ; map eclass to lp var or 'visiting
@@ -66,23 +61,26 @@
                    (push `(lp:<= ,var ,(visit-class class)) constraints)))))
       (dolist (enode (ensure-list enode))
         (push `(lp:<= 1 ,(visit-class (enode-find enode))) constraints)))
-    (lret ((solution
+    (let ((solution
             (lp:solve-problem
              (lp:parse-linear-problem
               `(lp:min (lp:+ ,@objective-terms))
               `(,@constraints
                 (lp:binary ,@ (hash-table-values class-vars))
                 (lp:binary ,@ (hash-table-values enode-vars))))))
-           (selections (make-hash-table)))
+          (selections (make-hash-table)))
       (maphash
        (lambda (enode var)
          (when (plusp (lp:solution-variable solution var))
            (setf (gethash (enode-find enode) selections) enode)))
-       enode-vars))))
+       enode-vars)
+      (values selections (lp:solution-objective-value solution)))))
 
 (defun lp-extract (enode weight-analysis)
-  "Extract a term for ENODE from `*egraph*' using ILP.
+  "Extract a term for ENODE from `*egraph*' using ILP. Return the extracted term
+and its cost.
 
 WEIGHT-ANALYSIS should compute the weight of each enode. Note that different
 from `greedy-extract', the cost model is implicitly additive."
-  (build-term enode (lp-select enode weight-analysis)))
+  (multiple-value-bind (selection cost) (lp-select enode weight-analysis)
+    (values (build-term enode selection) cost)))
